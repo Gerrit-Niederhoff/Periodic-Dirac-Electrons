@@ -2,8 +2,11 @@ import numpy as np
 from scipy.integrate import quad
 from scipy.special import assoc_laguerre
 import myBM as bm
+from scipy.optimize import brentq
+from cache import disk_cached
 
 hbarvf = 0.6582
+π = np.pi
 
 
 def integrand(E, λ, m, sign=1):
@@ -30,10 +33,46 @@ def integral(wave="oscillating", **kwargs):
     return result
 
 
+def first_roots(f, a, b, n_roots=2, steps=1000):
+    x = np.linspace(a, b, steps)
+    y = f(x)
+    roots = []
+    for i in range(len(x) - 1):
+        if y[i] == 0:
+            roots.append(x[i])
+        elif y[i] * y[i + 1] < 0:
+            roots.append(brentq(f, x[i], x[i + 1]))
+        if len(roots) == n_roots:
+            break
+    for j in range(n_roots - len(roots)):
+        roots.append(None)
+    return roots
+
+
+def general_classical_regions(Vfunc, E, m, maxRadius=20):
+    def Ekinsquared(r):
+        return E - Vfunc(r) - m * hbarvf / r
+
+    r0, r1 = first_roots(Ekinsquared, 1, maxRadius, n_roots=2)
+    return {"r0": r0, "r1": r1}
+
+
+def general_integral(Vfunc, E, m, **kwargs):
+    # Radial momentum in units of nm^-1
+    def p(r):
+        return np.sqrt((E - Vfunc(r)) ** 2 / hbarvf**2 - m**2 / r**2)
+
+    bounds = general_classical_regions(Vfunc, E, m, **kwargs)
+    if None in bounds.values():
+        raise ValueError(f"For E={E:.3f}, m={m}, no allowed region was found.")
+    # Integrate momentum to dimensionless phase (Note that r1,r2 have to be in units of nm)
+    result, _ = quad(p, bounds["r0"], bounds["r1"])
+    return result
+
+
 def classical_regions(E, λ, m):
     rm = E / 2 / λ
     mscaled = m * (hbarvf / λ)
-    print(rm)
     Δ = np.sqrt(rm**2 - mscaled)
     γ = np.sqrt(rm**2 + mscaled)
     return {"r0": rm - Δ, "r1": rm + Δ, "r2": rm + γ}
@@ -45,24 +84,38 @@ def decayrate(E, T, m, λ):
     return T**2 * freq
 
 
-def quantization(n, λ, m, damping=0.5, N_iter=100, **kwargs):
-    E_min = np.sqrt(hbarvf * m * λ) * 2 + 1e-3
-    E_max = E_min + 0.5
+@disk_cached("cache/analytics")
+def quantization(n, Vfunc, m, N_iter=100, **kwargs):
+    quant = 1 / 2 * (2 * π * n + π)
+    E_min = Vfunc(0)
+    for i in range(200):
+        bounds = general_classical_regions(Vfunc, E_min, m)
+        if None in bounds.values():
+            E_min += 0.01
+        else:
+            break
+    E_max = E_min + 1
+    for i in range(100):
+        bounds = general_classical_regions(Vfunc, E_max, m)
+        if None in bounds.values():
+            E_max -= 0.01
+        else:
+            break
     E = E_max / 2 + E_min / 2
-    q_cond = integral(E=E, **kwargs, λ=λ, m=m) / np.pi
+    q_cond = general_integral(E=E, Vfunc=Vfunc, **kwargs, m=m)
     itercount = 0
-    while not np.isclose(q_cond, n):
+    while not np.isclose(q_cond, quant):
         if itercount > N_iter:
             print("Not converged.")
             break
-        if q_cond > n:
+        if q_cond > quant:
             E_max = E
         else:
             E_min = E
         itercount += 1
         E = E_max / 2 + E_min / 2
-        q_cond = integral(E=E, λ=λ, m=m, **kwargs) / np.pi
-    return E, q_cond
+        q_cond = general_integral(E=E, m=m, Vfunc=Vfunc, **kwargs)
+    return {"E": E, "val": q_cond}
 
 
 def hydrogen(r, n, l, a):
@@ -77,6 +130,59 @@ def linear_potential_fit(θ, w):
     """
     kθ = bm.get_q(θ / 180 * np.pi)
     return np.pi * w * kθ, 0.84 / 0.11 * w
+
+
+def potential(X, Y, w, θ):
+    kθ = bm.get_q(θ * np.pi / 180)
+    res = np.zeros_like(X, dtype=complex)
+    for q in (bm.q1 * kθ, bm.q2 * kθ, bm.q3 * kθ):
+        res += np.exp(1j * q[0] * X + 1j * q[1] * Y)
+    return 2 * w * np.real(res)
+
+
+def mean_potential(r, *args, **kwargs):
+    rarr = np.asarray(r)
+    single = len(np.shape(rarr)) == 0
+    if single:
+        rarr = rarr[None]
+    φ = np.linspace(0, 1, 50) * 2 * np.pi
+    X = rarr[None, :] * np.cos(φ[:, None])
+    Y = rarr[None, :] * np.sin(φ[:, None])
+    angular = potential(X, Y, *args, **kwargs)
+    averaged = np.mean(angular, axis=0)
+    return averaged[0] if single else averaged
+
+
+def radial_wavefunction(r, E, Vfunc, m, n=0):
+    quant = 1 / 2 * (2 * π * n + π)
+    A = np.exp(1j * quant) * (1 - 1j)
+    B = 1 - 1j
+    classical_bounds = general_classical_regions(Vfunc, E, m)
+    r0 = classical_bounds["r0"]
+    r1 = classical_bounds["r1"]
+
+    def p(r):
+        return np.sqrt(abs(m**2 / r**2 - (E - Vfunc(r)) ** 2 / hbarvf**2))
+
+    if r < r0:
+        amp, _ = quad(p, r0, r)
+        radial = B * np.exp(amp)
+    elif r > r1:
+
+        def ρ(r):
+            return np.sqrt(m**2 / r**2 - (E - Vfunc(r)) ** 2 / hbarvf**2)
+
+        amp, _ = quad(p, r1, r)
+        radial = A * np.exp(-amp)
+    else:
+        phase, _ = quad(p, r0, r)
+        radial = np.exp(1j * phase) - 1j * np.exp(1j * (2 * quant - phase))
+    return radial
+
+
+def angular_wavefunction(θ, m):
+    angular = np.exp(-1j / 2 * θ) * (np.exp(1j * m * θ) + np.exp(-1j * m * θ))
+    return angular
 
 
 ##From semi-analytical analysis:

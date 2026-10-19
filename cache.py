@@ -4,8 +4,14 @@ import hashlib
 from pathlib import Path
 
 
+def to_jsonable(obj):
+    if callable(obj):
+        return obj.__qualname__  # or obj.__name__
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 def make_data_key(params):
-    params_json = json.dumps(params, sort_keys=True)
+    params_json = json.dumps(params, sort_keys=True, default=to_jsonable)
     return hashlib.sha256(params_json.encode()).hexdigest()
 
 
@@ -16,8 +22,13 @@ def disk_cached(cache_dir="cache"):
     def decorator(func):
         # arrays should be numpy arrays that are input, shouldn't be cached and therefore given as POSITIONAL arguments ONLY.
         def wrapper(*arrays, **params):
-            updatebool = params.pop("give_updates", False)
-            chunksize = params.pop("points_per_chunk", 2048)
+            updatebool = params.pop("give_updates", None)
+            chunksize = params.pop("points_per_chunk", None)
+            popped_args = {}
+            if updatebool is not None:
+                popped_args.update({"give_updates": updatebool})
+            if chunksize is not None:
+                popped_args.update({"points_per_chunk": chunksize})
             key = make_data_key(params)
             path = cache_dir / key
 
@@ -30,9 +41,7 @@ def disk_cached(cache_dir="cache"):
                     return {name: data[name] for name in data.files}
 
             # Cache miss
-            result = func(
-                *arrays, **params, give_updates=updatebool, points_per_chunk=chunksize
-            )
+            result = func(*arrays, **params, **popped_args)
 
             # Save atomically-ish into its own directory
             path.mkdir(parents=True, exist_ok=True)
@@ -40,7 +49,7 @@ def disk_cached(cache_dir="cache"):
             np.savez_compressed(data_file, **result)
 
             with open(params_file, "w") as f:
-                json.dump(params, f, indent=2, sort_keys=True)
+                json.dump(params, f, indent=2, sort_keys=True, default=to_jsonable)
 
             return result
 

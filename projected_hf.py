@@ -42,7 +42,13 @@ Implementation notes
 import time
 import warnings
 from collections import defaultdict
+
 import numpy as np
+
+from hf_berry import (
+    berry_fhs as _berry_fhs_pw,
+    plot_berry,
+)  # keep berry_fhs.py next to this file
 
 try:
     from scipy.linalg import eigh as _scipy_eigh
@@ -248,7 +254,9 @@ class ProjectedHF:
                  or an explicit array (Nk, nb, nb)
     dirac      : k -> 2x2 bare Dirac Hamiltonian (for P_ref="dirac_sea")
     states_fn  : optional kpts -> (E0, C) at arbitrary k (only for k-path bands)
-    kernel_dtype: dtype of the stored Fock kernel (complex64 halves memory)
+    kernel_dtype: dtype of the stored Fock kernel and of the Fock product.
+                 complex64: half memory, fastest, convergence floor ~1e-6..1e-7.
+                 complex128: full precision (tight tol possible), 2x memory/time.
     chunk_mb   : temporary memory per chunk while building the kernel
     """
 
@@ -525,10 +533,13 @@ class ProjectedHF:
         )
 
     def sigma_F(self, dP):
-        out = self._Kmat @ dP.reshape(-1).astype(self.kernel_dtype)
+        # One matrix-vector product in kernel_dtype (no conversion of the kernel):
+        # complex128 -> full precision; complex64 -> half memory, ~1e-7 noise floor.
+        v = dP.reshape(-1).astype(self.kernel_dtype, copy=False)
+        out = self._Kmat @ v
         return (
             -self.int_scale
-            * out.astype(np.complex128).reshape(self.Nk, self.nb, self.nb)
+            * out.astype(np.complex128, copy=False).reshape(self.Nk, self.nb, self.nb)
             / self.A
         )
 
@@ -551,6 +562,16 @@ class ProjectedHF:
         ev, vec = np.linalg.eigh(H)
         f, _ = occupy(ev, Ne)
         return np.einsum("kan,kn,kbn->kab", vec, f, vec.conj())
+
+    def smooth_seed(self, Delta, X, filling):
+        """
+        Return a smooth initial density matrix based on eigenstates of a given operator X projected into the non-interacting bands.f
+        """
+        Cdummy = self.C.reshape(self.Nk, -1, self.nb)
+        Xbandbasis = np.einsum("kpm,pq,kqn->kmn", Cdummy.conj(), X, Cdummy)
+        hdummy = Delta * Xbandbasis
+        hdummy[:, np.arange(self.nb), np.arange(self.nb)] += self.E0
+        return self._P_from_H(hdummy, self._Ne(filling))
 
     def noninteracting_P(self, filling):
         H = np.zeros((self.Nk, self.nb, self.nb), complex)
@@ -575,6 +596,11 @@ class ProjectedHF:
         return Ne
 
     # ------------------------------------------------------------------ SCF
+    def sigma(self, dP):
+        """Interaction self-energy Sigma_H[dP] + Sigma_F[dP] (linear in dP)."""
+        S = self.sigma_H(dP) + self.sigma_F(dP)
+        return 0.5 * (S + S.conj().swapaxes(-1, -2))
+
     def run(
         self,
         filling,
@@ -582,8 +608,11 @@ class ProjectedHF:
         T=0.0,
         T_start=None,
         anneal=0.85,
+        mixing="hybrid",
         beta=0.5,
         n_hist=8,
+        switch_tol=1e-3,
+        restart_factor=10.0,
         tol=1e-6,
         maxiter=500,
         print_every=10,
@@ -592,8 +621,21 @@ class ProjectedHF:
         filling : electrons per unit cell inside the active window (0 ... nb)
         T       : final smearing temperature (energy units); T_start > T anneals
                   geometrically (factor `anneal` per iteration) down to T.
+        mixing  : "oda"    optimal damping: exact line search on the (quadratic) HF
+                           energy between P_in and P_out; energy decreases
+                           monotonically at T = 0. Robust, slower at the end.
+                  "pulay"  Pulay/Anderson mixing with step beta and n_hist history.
+                  "hybrid" ODA until err < switch_tol, then Pulay; if Pulay raises
+                           the error above restart_factor x the best error so far,
+                           restart ODA from the best density (switch_tol /= 10).
+                  At T > 0 ODA minimises the energy, not the free energy, so it is
+                  a damping heuristic there; the monotonicity guarantee is for T = 0.
         tol     : convergence threshold on max |P_out - P_in|
+        Result dict also contains `modes` (mixing used per iteration) and
+        `energy_trace` (energy of P_in per ODA iteration, nan for Pulay steps).
         """
+        if mixing not in ("oda", "pulay", "hybrid"):
+            raise ValueError("mixing must be 'oda', 'pulay' or 'hybrid'")
         t0 = time.time()
         Ne = self._Ne(filling)
         P = (
@@ -602,8 +644,13 @@ class ProjectedHF:
             else np.array(P_init, complex)
         )
         mixer = Pulay(beta, n_hist)
-        converged, history = False, []
+        mode = "pulay" if mixing == "pulay" else "oda"
+        converged, history, modes, etrace = False, [], [], []
+        best_err, best_P = np.inf, P.copy()
         annealing = T_start is not None and T_start > T
+        H = self.hamiltonian(P)
+        E_cur = self.energy(P) * self.Nk  # total energy, tracked analytically in ODA
+        n_since_exact = 0
         for it in range(maxiter):
             Tcur = T
             if annealing:
@@ -611,21 +658,65 @@ class ProjectedHF:
                 if Tcur <= max(T, 1e-3 * T_start):  # end of anneal: switch to final T
                     Tcur, annealing = T, False
                     mixer.reset()
-            H = self.hamiltonian(P)
             ev, vec = np.linalg.eigh(H)
             f, mu = occupy(ev, Ne, Tcur)
             Pout = np.einsum("kan,kn,kbn->kab", vec, f, vec.conj())
-            err = np.abs(Pout - P).max()
+            dP = Pout - P
+            err = np.abs(dP).max()
             history.append(err)
+            modes.append(mode)
+            etrace.append(E_cur / self.Nk if mode == "oda" else np.nan)
             if self.verbose and (it % print_every == 0):
                 print(
-                    f"  it {it:4d}  err {err:.2e}  mu {mu:+.5f}  T {Tcur:.2e}",
+                    f"  it {it:4d}  err {err:.2e}  mu {mu:+.5f}  T {Tcur:.2e}  [{mode}]",
                     flush=True,
                 )
             if err < tol and not annealing:
                 converged = True
                 break
-            P = mixer.step(P, Pout)
+
+            if mixing == "hybrid":
+                if err < best_err:
+                    best_err, best_P = err, P.copy()
+                if mode == "oda" and err < switch_tol and not annealing:
+                    mode = "pulay"
+                    mixer.reset()
+                elif mode == "pulay" and err > restart_factor * best_err:
+                    mode = "oda"
+                    switch_tol /= 10
+                    mixer.reset()
+                    P = best_P.copy()
+                    H = self.hamiltonian(P)
+                    E_cur = self.energy(P) * self.Nk
+                    n_since_exact = 0
+                    continue
+
+            if mode == "oda":
+                SdP = self.sigma(dP)
+                a = np.einsum("kab,kba->", H, dP).real  # dE/dlambda at 0
+                b = 0.5 * np.einsum("kab,kba->", SdP, dP).real  # curvature / 2
+                if a >= 0:  # no descent direction (T > 0 or converged)
+                    lam = beta
+                elif b <= 0:  # concave: minimum at the endpoint
+                    lam = 1.0
+                else:
+                    lam = min(1.0, -a / (2 * b))
+                P = P + lam * dP
+                H = H + lam * SdP  # exact: Sigma is linear in P
+                E_cur += lam * a + lam**2 * b
+                n_since_exact += 1
+                if n_since_exact >= 25:  # refresh to avoid accumulated round-off
+                    H = self.hamiltonian(P)
+                    E_cur = self.energy(P) * self.Nk
+                    n_since_exact = 0
+            else:
+                P = mixer.step(P, Pout)
+                H = self.hamiltonian(P)
+                E_cur = np.nan
+                n_since_exact = 0
+            if mode == "oda" and not np.isfinite(E_cur):
+                E_cur = self.energy(P) * self.Nk
+
         P = Pout
         H = self.hamiltonian(P)
         ev, vec = np.linalg.eigh(H)
@@ -644,11 +735,15 @@ class ProjectedHF:
             converged=converged,
             n_iter=it + 1,
             history=np.array(history),
+            modes=modes,
+            energy_trace=np.array(etrace),
             gaps=band_gaps(ev),
         )
 
     # ------------------------------------------------------- off-grid H_HF
-    def hf_hamiltonian_at(self, kpts, P, chunk=128, states=None):
+    def hf_hamiltonian_at(
+        self, kpts, P, chunk=128, states=None, n_jobs=1, backend="threads", single=False
+    ):
         """
         Exact HF Hamiltonian at arbitrary momenta from the converged coarse-grid P.
         states = (E0, C) at kpts; if omitted, self.states_fn(kpts) is used.
@@ -671,105 +766,190 @@ class ProjectedHF:
             Lf = np.einsum("kgsm,kgsn->kmn", self._shifted(Cf, G).conj(), Cf)
             Sig += self.VG[gi] * rho[gi].conj() * Lf / self.A
 
-        # Fock: q = k'_c - k_f + G
+        # Fock: q = k'_c - k_f + G, in spatially compact chunks, optionally parallel
         kf_all = (kpts - self.k0) @ self.Binv.T
-        lo = np.floor(kf_all.min(0)).astype(int) - self.Rbox - 1
-        hi = np.ceil(kf_all.max(0)).astype(int) + self.Rbox + 1
-        chunks = [slice(s, min(s + chunk, nf)) for s in range(0, nf, chunk)]
-        Cff = [self._flat(Cf[sl]) for sl in chunks]
-        for g1 in range(lo[0], hi[0] + 1):
-            for g2 in range(lo[1], hi[1] + 1):
-                g = np.array([g1, g2])
-                Cs = None
-                for sl, Cfl in zip(chunks, Cff):
-                    qfrac = self.kfrac[None, :, :] + g - kf_all[sl, None, :]
-                    qabs = np.linalg.norm(qfrac @ self.B.T, axis=-1)  # (nfc, Nk)
-                    mask = qabs < self.qc_eff
-                    if not mask.any():
-                        continue
-                    if Cs is None:
-                        Cs = self._flat(self._shifted(self.C.astype(np.complex128), g))
-                    nfc = sl.stop - sl.start
-                    L = (
-                        (Cs.conj().T @ Cfl)
-                        .reshape(self.Nk, nb, nfc, nb)
-                        .transpose(2, 0, 1, 3)
-                    )
-                    W = np.zeros_like(qabs)
-                    W[mask] = self.V(qabs[mask])
-                    T = L.conj().swapaxes(-1, -2) @ dP[None] @ L
-                    Sig[sl] -= np.einsum("fc,fcab->fab", W, T) / self.A
+        ntile = max(1, int(np.ceil(np.sqrt(nf / chunk))))
+        tiles = np.floor(kf_all * ntile).astype(int)
+        order = np.lexsort((kf_all[:, 1], kf_all[:, 0], tiles[:, 1], tiles[:, 0]))
+        C128 = self.C.astype(np.complex128)
+        cmin, cmax = self.kfrac.min(0), self.kfrac.max(0)
+        tasks = []
+        for s0 in range(0, nf, chunk):
+            idx = order[s0 : s0 + chunk]
+            kf = kf_all[idx]
+            lo = np.floor(kf.min(0) - cmax).astype(int) - self.Rbox - 1
+            hi = np.ceil(kf.max(0) - cmin).astype(int) + self.Rbox + 1
+            gbox = ((lo[0], hi[0]), (lo[1], hi[1]))
+            sidx = {
+                (a, b): self._shift_index((a, b))
+                for a in range(lo[0], hi[0] + 1)
+                for b in range(lo[1], hi[1] + 1)
+            }
+            tasks.append(
+                (
+                    kf,
+                    Cf[idx],
+                    self.kfrac,
+                    C128,
+                    dP,
+                    self.B,
+                    sidx,
+                    gbox,
+                    self.qc_eff,
+                    self.V,
+                    np.complex64 if single else np.complex128,
+                )
+            )
+        results = _parallel_map(_fock_chunk, tasks, n_jobs, backend)
+        for s0, res in zip(range(0, nf, chunk), results):
+            Sig[order[s0 : s0 + chunk]] -= res / self.A
         H = self.int_scale * Sig
         H[:, np.arange(nb), np.arange(nb)] += E0f
         return E0f, Cf, 0.5 * (H + H.conj().swapaxes(-1, -2))
 
-    def hf_bands_at(self, kpts, P, chunk=128, states=None):
-        return np.linalg.eigvalsh(self.hf_hamiltonian_at(kpts, P, chunk, states)[2])
+    def hf_bands_at(
+        self, kpts, P, chunk=128, states=None, n_jobs=1, backend="threads", single=False
+    ):
+        return np.linalg.eigvalsh(
+            self.hf_hamiltonian_at(kpts, P, chunk, states, n_jobs, backend, single)[2]
+        )
 
     # ------------------------------------------------------- Berry curvature
-    def fine_grid(self, P, Nf, chunk=128):
+    def fine_grid(self, P, Nf, chunk=128, n_jobs=1, backend="threads", single=False):
         """
         HF solution on the Nf x Nf grid of grid_fn(Nf).
         Compute once and pass to berry_fhs(..., fine=...) for every band group.
         """
         g = self._normalize_grid(*self.grid_fn(Nf), Nf)
-        _, Cf, Hf = self.hf_hamiltonian_at(g["kpts"], P, chunk, states=(g["E"], g["C"]))
+        _, Cf, Hf = self.hf_hamiltonian_at(
+            g["kpts"],
+            P,
+            chunk,
+            states=(g["E"], g["C"]),
+            n_jobs=n_jobs,
+            backend=backend,
+            single=single,
+        )
         ev, a = np.linalg.eigh(Hf)
         return dict(
             Nf=Nf, kfrac=g["kfrac"], kpts=g["kpts"], C=Cf, H=Hf, evals=ev, evecs=a
         )
 
-    def berry_fhs(self, P, Nf, bands, chunk=128, fine=None):
+    def berry_fhs(
+        self,
+        P,
+        Nf,
+        bands,
+        chunk=128,
+        fine=None,
+        n_jobs=1,
+        backend="threads",
+        single=False,
+    ):
         """
         Fukui-Hatsugai-Suzuki Berry curvature of the HF band group `bands`
         (indices 0..nb-1 into the ascending HF spectrum) on the Nf x Nf grid of
-        grid_fn(Nf). Omega is returned on that grid in residue order (i1, i2).
-        Pass fine=self.fine_grid(P, Nf) to reuse the fine-grid HF solution.
+        grid_fn(Nf). Pass fine=self.fine_grid(P, Nf) to reuse the fine-grid HF
+        solution for several band groups.
 
+        Thin wrapper around berry_fhs.berry_fhs, so the output is plot-ready:
+        Omega, corners, centers, Omega_input, chern, max_flux, min_overlap
+        (see that function; plot with berry_fhs.plot_berry(result)), plus
+        evals (fine-grid HF bands) and min_gap_below / min_gap_above.
         Convention: A = i<u|grad u>, Omega = curl A, C = (1/2pi) int Omega.
-        Returns dict(Omega (Nf,Nf), chern, evals (Nf*Nf, nb), kpts, min_gap_below/above).
         """
         bands = np.atleast_1d(bands)
         if fine is None or fine["Nf"] != Nf:
-            fine = self.fine_grid(P, Nf, chunk)
-        kfr, kpts, Cf, ev, a = (
-            fine["kfrac"],
+            fine = self.fine_grid(
+                P,
+                Nf,
+                chunk,
+                n_jobs=n_jobs,
+                backend=backend,
+                single=single,
+            )
+        Psi = np.einsum("kgsm,kmn->kgsn", fine["C"], fine["evecs"][:, :, bands])
+        out = _berry_fhs_pw(
             fine["kpts"],
-            fine["C"],
-            fine["evals"],
-            fine["evecs"],
+            Psi.reshape(Nf * Nf, 2 * self.nG, len(bands)),
+            self.B[:, 0],
+            self.B[:, 1],
+            self.Gvecs,
         )
-        Psi = np.einsum("kgsm,kmn->kgsn", Cf, a[:, :, bands])
-
-        links = []
-        for mu in (np.array([1, 0]), np.array([0, 1])):
-            jj, gsh = self._locate(kfr + mu / Nf, kfr, Nf)
-            Pn = Psi[jj]
-            for gv in np.unique(gsh, axis=0):
-                if not gv.any():
-                    continue
-                sel = np.all(gsh == gv, axis=1)
-                Pn[sel] = self._shifted(Psi[jj[sel]], gv)
-            ov = np.einsum("kgsm,kgsn->kmn", Psi.conj(), Pn)
-            d = np.linalg.det(ov)
-            if np.abs(d).min() < 1e-6:
-                warnings.warn(
-                    "tiny link overlap: band group not gapped or Nf too small"
-                )
-            links.append((d / np.abs(d)).reshape(Nf, Nf))
-        U1, U2 = links
-        F = np.angle(
-            U1 * np.roll(U2, -1, axis=0) * np.roll(U1, -1, axis=1).conj() * U2.conj()
-        )
-        dA = self.A_bz / Nf**2
-        Omega = -self.orient * F / dA
-        chern = -self.orient * F.sum() / (2 * np.pi)
-        out = dict(Omega=Omega, chern=chern, evals=ev, kpts=kpts)
+        ev = fine["evals"]
+        out["evals"] = ev
         if bands.min() > 0:
             out["min_gap_below"] = (ev[:, bands.min()] - ev[:, bands.min() - 1]).min()
         if bands.max() < self.nb - 1:
             out["min_gap_above"] = (ev[:, bands.max() + 1] - ev[:, bands.max()]).min()
         return out
+
+
+def _fock_chunk(
+    kf, Cf, kfrac_c, C_c, dP, B, sidx, gbox, qc_eff, V, dtype=np.complex128
+):
+    """
+    Fock sum for one chunk of off-grid points: sum_{k',G} V Lam^dag dP Lam, shape (nf, nb, nb).
+    Only coarse partners inside the interaction cutoff are used.
+    kf: (nf,2) fractional momenta; Cf: (nf,nG,2,nb); sidx: {g: plane-wave shift index}.
+    """
+    nf, nG, _, nb = Cf.shape
+    out = np.zeros((nf, nb, nb), complex)
+    Cfl = Cf.transpose(1, 2, 0, 3).reshape(2 * nG, nf * nb).astype(dtype)
+    pad = np.concatenate([C_c, np.zeros_like(C_c[:, :1])], axis=1).astype(dtype)
+    dP = dP.astype(dtype)
+    (lo1, hi1), (lo2, hi2) = gbox
+    for g1 in range(lo1, hi1 + 1):
+        for g2 in range(lo2, hi2 + 1):
+            qfrac = kfrac_c[None, :, :] + np.array([g1, g2]) - kf[:, None, :]
+            qabs = np.linalg.norm(qfrac @ B.T, axis=-1)  # (nf, Nk)
+            mask = qabs < qc_eff
+            if not mask.any():
+                continue
+            js = np.where(mask.any(axis=0))[0]  # coarse partners used
+            Cs = pad[js][:, sidx[(g1, g2)]]  # states at k'_c + G
+            Csf = Cs.transpose(1, 2, 0, 3).reshape(2 * nG, len(js) * nb)
+            L = (Csf.conj().T @ Cfl).reshape(len(js), nb, nf, nb)  # [c, m, f, n]
+            mj = mask[:, js]
+            W = np.zeros(mj.shape, dtype=np.float32 if dtype == np.complex64 else float)
+            W[mj] = V(qabs[:, js][mj])  # (nf, nj)
+            Y = np.matmul(dP[js], L.reshape(len(js), nb, nf * nb)).reshape(
+                len(js), nb, nf, nb
+            )
+            A_ = L.conj() * W.T[:, None, :, None]
+            out += A_.transpose(2, 3, 0, 1).reshape(nf, nb, len(js) * nb) @ Y.transpose(
+                2, 0, 1, 3
+            ).reshape(nf, len(js) * nb, nb)
+    return out
+
+
+def _parallel_map(func, tasks, n_jobs, backend):
+    """Run func(*t) for t in tasks; n_jobs=-1 uses all cores."""
+    import os
+
+    if n_jobs is None or n_jobs == 1 or len(tasks) == 1:
+        return [func(*t) for t in tasks]
+    n = os.cpu_count() if n_jobs < 0 else n_jobs
+    try:  # avoid BLAS oversubscription if possible
+        from threadpoolctl import threadpool_limits
+
+        limit = threadpool_limits(1)
+    except ImportError:
+        limit = None
+    try:
+        if backend == "threads":
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=n) as ex:
+                return list(ex.map(lambda t: func(*t), tasks))
+        elif backend == "loky":
+            from joblib import Parallel, delayed
+
+            return Parallel(n_jobs=n, backend="loky")(delayed(func)(*t) for t in tasks)
+        raise ValueError("backend must be 'threads' or 'loky'")
+    finally:
+        if limit is not None:
+            limit.restore_original_limits()
 
 
 def band_gaps(evals):

@@ -10,14 +10,14 @@ import warnings
 # from scipy.special import assoc_laguerre as lag
 # from math import factorial
 
-e_over_2hbar = 0.001519  # 1 / (T nm^2)
+TWO_HBAR_OVER_E = 1316.423914
 
 vhbar = 0.6582  # eV*nm
 σx = np.array([[0, 1], [1, 0]])
 σy = np.array([[0, -1j], [1j, 0]])
 σz = np.array([[1, 0], [0, -1]])
 σ0 = np.eye(2)
-Nk = 20
+Nk = 50
 π = np.pi
 a = 0.142  # nm
 k_D = 4 * π / 3 / np.sqrt(3) / a
@@ -30,7 +30,7 @@ R2 = 2 * π * np.array([2 / np.sqrt(3), 0])
 
 
 p1 = q1 / 2  # M-point
-p2 = (q1 - q3) / 3  # K-point
+p2 = (q1 - q2) / 3  # K-point
 p0 = np.zeros(2)  # Γ-Point
 
 Nk2 = int(np.round((Nk * np.linalg.norm(p2 - p1) / np.linalg.norm(p1))))
@@ -47,7 +47,7 @@ path3 = p2[None] + arr3[:, None] * (p0[None, :] - p2[None])
 hexagonalpath = np.concat((path1, path2, path3))
 pathlabels = (
     [0, Nk, Nk2 + Nk, Nk + Nk2 + Nk3],
-    ["$\\Gamma$", "$M$", "$K$", "$\\Gamma$"],
+    [r"$\Gamma$", r"$M$", r"$K$", r"$\Gamma$"],
 )
 s1 = np.array([1, 0])
 s2 = np.array([0, 1])
@@ -66,6 +66,20 @@ hpath2 = np.array([0, 0.5])[None, :] + arr2[:, None] * 0.5 * h1[None, :]
 hpath3 = 0.5 * (h1 + np.array([0, 1]))[None, :] * (1 - arr3)[:, None]
 
 honeycombpath = np.concat((hpath1, hpath2, hpath3))
+
+
+def construct_path(kpoints, Nvals):
+    """ """
+    n = len(kpoints)
+    path = np.zeros((0, 2))
+    for iprev in range(n):
+        inext = (iprev + 1) % n
+        k = kpoints[iprev]
+        Δk = kpoints[inext] - k
+        arr = np.linspace(0, 1, Nvals[iprev], endpoint=False)
+        segment = k[None, :] + arr[:, None] * Δk
+        path = np.concatenate((path, segment), axis=0)
+    return path
 
 
 def dirac(k):
@@ -312,14 +326,18 @@ def magnetic_moment(blochstates, energies, band_energy, nbands=2, cutoff=9):
     return mz[0, 1] - mz[1, 0]
 
 
-def H_along_path(θ, **kwargs):
+def H_along_path(θ, path=None, **kwargs):
     """
     Take a twist angle θ and builds the scattering hamiltonian along the high-symmetry
     path of the miniBZ, with any further arguments passed along to build_H.
     """
     q = get_q(θ * π / 180)
-    path = hexagonalpath
-    H = build_H(q * path, q, **kwargs)
+    if path is None:
+        k = q * hexagonalpath
+    else:
+        k = q * path
+
+    H = build_H(k, q, **kwargs)
 
     return H
 
@@ -488,12 +506,10 @@ def plot_bands(w, θ, cutoff=8, minE=-0.33, maxE=0.0, **kwargs):
 def states_on_grid(
     N,
     θ=0.8,
-    flatband_energy=0.216,
-    nfb=3,
-    n_above=1,
-    n_below=0,
     points_per_chunk=5000,
     give_updates=False,
+    all_bands=True,
+    band_ind=None,
     **kwargs,
 ):
     """
@@ -510,10 +526,14 @@ def states_on_grid(
     Kgrid = k1[:, None, :] + k2[None, :, :]
     Kgrid *= q
     E_Γpoint = np.linalg.eigvalsh(build_H(np.zeros(2), q=q, **kwargs))
-    fb_ind = np.argsort(abs(E_Γpoint - flatband_energy), axis=-1)[:nfb]
-    band_ind = np.arange(
-        np.min(fb_ind) - n_below, np.max(fb_ind) + n_above + 1, 1, dtype=int
-    )
+    if all_bands:
+        print("Storing entire band structure.")
+        band_ind = np.arange(np.shape(E_Γpoint)[-1], dtype=int)
+    else:
+        if band_ind is None:
+            raise ValueError(
+                "all_bands=False is only allowed when also giving a list of band indices."
+            )
     activebands_chunks = []
     activestates_chunks = []
     rows_per_chunk = max(1, points_per_chunk // N)
@@ -533,6 +553,21 @@ def states_on_grid(
     activebands = np.concatenate(activebands_chunks, axis=0)
     activestates = np.concatenate(activestates_chunks, axis=0)
     return {"bands": activebands, "blochstates": activestates, "kgrid": Kgrid}
+
+
+def selected_bands(flatband_energy=0.216, nfb=3, n_above=1, n_below=0, **kwargs):
+    print("Loading states...")
+    data = states_on_grid(**kwargs, all_bands=True)
+    print("Done.")
+    E = data["bands"]
+    Nk = np.shape(E)[0]
+    fb_ind = np.argsort(abs(E[Nk // 2, Nk // 2, :] - flatband_energy), axis=-1)[:nfb]
+    band_ind = np.arange(
+        np.min(fb_ind) - n_below, np.max(fb_ind) + n_above + 1, 1, dtype=int
+    )
+    data["bands"] = data["bands"][..., band_ind]
+    data["blochstates"] = data["blochstates"][..., band_ind]
+    return data
 
 
 def translate_lattice(lat, g):
@@ -794,7 +829,7 @@ def berry_fhs(kgrid, vecs, b1, b2, Gvecs):
     )
     orient = np.sign(np.linalg.det(B))
     dA = abs(np.linalg.det(B)) / Nk
-    Omega = -orient * F / dA
+    Omega = -orient * F
     chern = -orient * F.sum() / (2 * np.pi)
     if min_ov < 1e-6:
         warnings.warn("tiny link overlap: band group not gapped or grid too coarse")
@@ -809,3 +844,133 @@ def berry_fhs(kgrid, vecs, b1, b2, Gvecs):
         max_flux=np.abs(F).max(),
         min_overlap=min_ov,
     )
+
+
+def orbital_moment_matrix(
+    evals,
+    evecs,
+    dH,
+    bands,
+    tol,
+    eps_remote=1e-8,
+    two_hbar_over_e=TWO_HBAR_OVER_E,
+    chunk_size=None,
+    warn=True,
+):
+    """
+    z-component of the orbital magnetic moment matrices M_ij (i, j in `bands`) on a grid of
+    k-points, built only from Hamiltonian derivatives.
+
+        M_ij = (i e / 2 hbar) sum_l <i|dH|l> x <l|dH|j> * G_ijl
+
+    G_ijl = [g(e_i - e_l) + g(e_j - e_l)] / 2 (terms l = i, l = j excluded),
+    with g(x) = x / (x^2 + tol^2) for listed bands l and
+    g(x) = x / (x^2 + eps_remote^2) for unlisted bands l. Off-diagonal
+    elements are multiplied by tol^2 / ((e_i - e_j)^2 + tol^2).
+    Exactly degenerate clusters inside `bands` thus get the non-Abelian
+    (Culcer-Yao-Niu) block, well separated bands the single-band moment,
+    and the crossover is smooth.
+
+    Sign convention: electrons (charge -e). Flip the sign for holes.
+
+    Parameters
+    ----------
+    evals : (..., N) eigenvalues in eV, any number of leading k-axes.
+            Must be the FULL spectrum at each k.
+    evecs : (..., Nb, N) eigenvectors as columns (as from np.linalg.eigh).
+    dH    : (2, Nb, Nb) dH/dk_x, dH/dk_y in eV*nm (2D), k-independent.
+            Must be the derivative of the Bloch Hamiltonian in the convention
+            whose phases include intra-cell orbital positions.
+    bands : sequence of n band indices.
+    tol   : crossover energy scale in eV (cluster vs. separated bands).
+    eps_remote : tiny regularizer (eV) for denominators with unlisted bands.
+    chunk_size : number of k-points processed at once (bounds memory,
+            ~ chunk_size * n^2 * N complex numbers). None = all at once.
+    warn  : warn if an unlisted band comes within `tol` of a listed band.
+
+    Returns
+    -------
+    M : (..., n, n) complex, z-component M^z_ij, Hermitian, in eV/T.
+    """
+    evals = np.asarray(evals, dtype=float)
+    evecs = np.asarray(evecs)
+    dH = np.asarray(dH)
+    bands = np.asarray(bands, dtype=int)
+
+    N = evals.shape[-1]
+    Nb = evecs.shape[-2]
+    n = bands.size
+    kshape = evals.shape[:-1]
+
+    if tol <= 0:
+        raise ValueError("tol must be positive")
+    if evecs.shape != kshape + (Nb, N):
+        raise ValueError(
+            f"evecs shape {evecs.shape} incompatible with evals shape {evals.shape}"
+        )
+    if dH.shape != (2, Nb, Nb):
+        raise ValueError(f"dH must have shape (2, {Nb}, {Nb})")
+    if N < Nb:
+        warnings.warn(
+            "Fewer eigenstates than basis functions: the remote-band sum is truncated."
+        )
+
+    K = int(np.prod(kshape)) if kshape else 1
+    ev = evals.reshape(K, N)
+    U = evecs.reshape(K, Nb, N)
+    step = K if chunk_size is None else max(1, int(chunk_size))
+
+    listed = np.zeros(N, dtype=bool)
+    listed[bands] = True
+    reg = np.where(listed, tol, eps_remote)  # (N,)
+    lidx = np.arange(N)
+    excl = (lidx[None, None, :] == bands[:, None, None]) | (
+        lidx[None, None, :] == bands[None, :, None]
+    )  # (n, n, N)
+
+    out = np.empty((K, n, n), dtype=complex)
+    n_warn_k, warn_pairs = 0, set()
+
+    for s in range(0, K, step):
+        e = ev[s : s + step]  # (k, N)
+        u = U[s : s + step]  # (k, Nb, N)
+
+        # A[k, c, i, l] = <u_i| dH_c |u_l>,  B[k, c, l, j] = <u_l| dH_c |u_j>
+        dHU = dH[None] @ u[:, None]  # (k, 2, Nb, N)
+        A = u[:, None][..., bands].conj().swapaxes(-1, -2) @ dHU  # (k,2,n,N)
+        B = A.conj().swapaxes(-1, -2)  # (k, 2, N, n)
+
+        e_in = e[:, bands]  # (k, n)
+        diff = e_in[:, :, None] - e[:, None, :]  # (k, n, N)
+        g = diff / (diff**2 + reg**2)
+
+        if warn:
+            near = (~listed)[None, None, :] & (np.abs(diff) < tol)
+            if near.any():
+                n_warn_k += int(near.any(axis=(1, 2)).sum())
+                _, ii, ll = np.nonzero(near)
+                warn_pairs.update(zip(bands[ii].tolist(), ll.tolist()))
+
+        G = 0.5 * (g[:, :, None, :] + g[:, None, :, :])  # (k, n, n, N)
+        G[:, excl] = 0.0
+
+        # (dH x dH)_z: T_ij = sum_l <i|dH_x|l><l|dH_y|j> G_ijl; the y-x term
+        # equals T^dagger because G is real and symmetric in (i, j)
+        T = np.einsum("kil,klj,kijl->kij", A[:, 0], B[:, 1], G)
+        cross = T - T.conj().swapaxes(-1, -2)  # (k, n, n)
+
+        d_in = e_in[:, :, None] - e_in[:, None, :]
+        W = tol**2 / (d_in**2 + tol**2)  # (k, n, n)
+
+        M = 1j * cross * W / two_hbar_over_e
+        out[s : s + step] = 0.5 * (M + M.conj().swapaxes(-1, -2))
+
+    if warn and n_warn_k:
+        warnings.warn(
+            f"At {n_warn_k} k-point(s), listed band(s) are near-degenerate "
+            f"with unlisted band(s) (listed, unlisted): {sorted(warn_pairs)}. "
+            "Their mutual terms are suppressed; enlarge `bands` if these "
+            "bands matter."
+        )
+
+    return out.reshape(kshape + (n, n))
