@@ -51,10 +51,30 @@ def first_roots(f, a, b, n_roots=2, steps=1000):
 
 def general_classical_regions(Vfunc, E, m, maxRadius=20):
     def Ekinsquared(r):
-        return E - Vfunc(r) - m * hbarvf / r
+        return (E - Vfunc(r)) - m * hbarvf / r
 
     r0, r1 = first_roots(Ekinsquared, 1, maxRadius, n_roots=2)
-    return {"r0": r0, "r1": r1}
+
+    def Ehole(r):
+        return (Vfunc(r) - E) - m * hbarvf / r
+
+    r2 = first_roots(Ehole, r1, maxRadius + 5, n_roots=1)[0]
+
+    def Etotkin(r):
+        return E - Vfunc(r)
+
+    first_zero = first_roots(Etotkin, 1, 30, n_roots=1)[0]
+    if first_zero is None:
+        valid = True
+    elif r0 is not None:
+        valid = first_zero > r0
+    else:
+        valid = False
+    return (
+        {"r0": r0, "r1": r1, "r2": r2}
+        if valid
+        else {"r0": None, "r1": None, "r2": None}
+    )
 
 
 def general_integral(Vfunc, E, m, **kwargs):
@@ -63,7 +83,7 @@ def general_integral(Vfunc, E, m, **kwargs):
         return np.sqrt((E - Vfunc(r)) ** 2 / hbarvf**2 - m**2 / r**2)
 
     bounds = general_classical_regions(Vfunc, E, m, **kwargs)
-    if None in bounds.values():
+    if bounds["r0"] is None or bounds["r1"] is None:
         raise ValueError(f"For E={E:.3f}, m={m}, no allowed region was found.")
     # Integrate momentum to dimensionless phase (Note that r1,r2 have to be in units of nm)
     result, _ = quad(p, bounds["r0"], bounds["r1"])
@@ -94,8 +114,9 @@ def quantization(n, Vfunc, m, N_iter=100, **kwargs):
             E_min += 0.01
         else:
             break
-    E_max = E_min + 1
-    for i in range(100):
+    print(E_min)
+    E_max = E_min + 0.5
+    for i in range(50):
         bounds = general_classical_regions(Vfunc, E_max, m)
         if None in bounds.values():
             E_max -= 0.01

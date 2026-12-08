@@ -156,6 +156,39 @@ def rotationMatrix(φ, lattice, shift=np.zeros((2))):
     return biggerMatrix
 
 
+def mirror(mvec):
+    """
+    Return a mirror representation for a mirror with mirror line vector mvec
+    """
+    m = mvec / np.linalg.norm(mvec)
+    rot = np.array([[0, -1], [1, 0]])
+    mperp = rot @ m
+    basis = np.array([m, mperp]).T
+    # Mirror is: rotate to appropriate frame, flip x-coordinate, then rotate back.
+    flip = σz
+    operator = basis @ flip @ basis.T
+    return operator
+
+
+def mirrorMatrix(nvec, lattice):
+    operator = mirror(nvec)
+    matches = 0
+    N = len(lattice)
+    bigMatrix = np.zeros((N, N), dtype=complex)
+    for i in range(N):
+        newp = operator @ lattice[i]
+        for j in range(N):
+            if np.allclose(newp, lattice[j]):
+                bigMatrix[j, i] = 1
+                matches += 1
+                break
+    n = nvec / np.linalg.norm(nvec)
+    pseudospin = n[0] * σx + n[1] * σy
+    biggerMatrix = np.kron(bigMatrix, pseudospin)
+    print(f"{matches} matches out of {N}.")
+    return biggerMatrix
+
+
 def rotationRepresentation(states, operator):
     """
     Given a (small) set of states, presumably with degenerate energies (though this isn't checked), calculates the matrix elements of the given
@@ -282,6 +315,35 @@ def build_H(
             perturbation_matrix += uniform_perturbation[i] * (σx, σy, σz)[i]
         H += np.kron(np.eye(Nshells), perturbation_matrix)
     return H[0] if single else H
+
+
+def perturbation(scatterings, matrixelements, lat, coupling_matrix=np.eye(2)):
+    """
+    Calculated a more general perturbing potential to the more basic one implemented in build_H().
+    Takes a list/tuple of 2-tuples, where each contains some reciprocal lattice vector (potential harmonic) and the corresponding matrix element,
+    then constructs the corresponding scattering terms for the hamiltonian.
+    Should be passed the reciprocal lattice used for H, so that it can build everything in the right basis.
+    """
+    Nshells = len(lat)
+    ΔH = np.zeros((Nshells, Nshells), dtype=complex)
+    for i, q in enumerate(scatterings):
+        for j in range(Nshells):
+            for k in range(Nshells):
+                if np.allclose(lat[k] - lat[j], q, atol=1e-3):
+                    ΔH[j, k] = matrixelements[i]
+    ΔH = np.kron(ΔH, coupling_matrix)
+    if np.max(np.abs(ΔH - ΔH.T.conj())) > 1e-8:
+        raise ValueError(
+            "The matrix-elements don't result in a hermitian perturbation."
+        )
+    return ΔH
+
+
+def band_isolator(Uk, Ek):
+    Emean = (np.max(Ek) + np.min(Ek)) / 2
+    proj = Uk[..., :, None] * Uk.conj()[..., None, :]
+    δH = (Emean - Ek)[..., None, None] * proj
+    return δH
 
 
 def build_D(cutoff=9):
@@ -498,7 +560,7 @@ def plot_bands(w, θ, cutoff=8, minE=-0.33, maxE=0.0, **kwargs):
     ax.plot(E, c="deepskyblue")
     ax.set_ylim(minE, maxE)
     ax.set_xticks(*pathlabels)
-    ax.set_title(f"w={w:.3f} eV, θ = {θ:.3f}")
+    ax.set_title(f"$w={w:.3f} eV, \\theta = {θ:.3f}$")
     return fig, ax
 
 

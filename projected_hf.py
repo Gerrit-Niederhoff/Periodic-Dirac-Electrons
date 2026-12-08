@@ -195,6 +195,45 @@ def occupy(evals, Ne, T=0.0):
     return f.reshape(evals.shape), mu
 
 
+def occupy_per_k(evals, n_k, T=0.0):
+    """
+    Occupations with exactly n_k electrons at every k (evals: (Nk, nb), ascending per k).
+    T = 0: lowest n_k states at each k (degenerate states at the boundary share).
+    T > 0: Fermi-Dirac with a separate chemical potential mu_k per k.
+    Returns (f, mu): mu is the mid-gap value between band n_k-1 and n_k across the
+    BZ (meaningful as a common chemical potential only if the indirect gap is > 0).
+    """
+    Nk, nb = evals.shape
+    if not 0 <= n_k <= nb:
+        raise ValueError(f"n_k must be between 0 and {nb}")
+    if T > 0:
+        lo = evals.min(1) - 50 * T
+        hi = evals.max(1) + 50 * T
+        for _ in range(100):
+            mu_k = 0.5 * (lo + hi)
+            n = (0.5 * (1 - np.tanh((evals - mu_k[:, None]) / (2 * T)))).sum(1)
+            lo, hi = np.where(n < n_k, mu_k, lo), np.where(n < n_k, hi, mu_k)
+        mu_k = 0.5 * (lo + hi)
+        f = 0.5 * (1 - np.tanh((evals - mu_k[:, None]) / (2 * T)))
+    else:
+        f = np.zeros_like(evals)
+        f[:, :n_k] = 1.0
+        if 0 < n_k < nb:  # share degenerate states at the boundary
+            tol = 1e-9 * max(1.0, np.abs(evals).max())
+            Ef = evals[:, n_k - 1]
+            deg = np.abs(evals - Ef[:, None]) <= tol
+            below = evals < Ef[:, None] - tol
+            ndeg = deg.sum(1)
+            f = np.where(
+                below, 1.0, np.where(deg, ((n_k - below.sum(1)) / ndeg)[:, None], 0.0)
+            )
+    if 0 < n_k < nb:
+        mu = 0.5 * (evals[:, n_k - 1].max() + evals[:, n_k].min())
+    else:
+        mu = evals.max() if n_k == nb else evals.min()
+    return f, mu
+
+
 class Pulay:
     """Pulay/Anderson mixing of density matrices."""
 
@@ -563,6 +602,28 @@ class ProjectedHF:
         f, _ = occupy(ev, Ne)
         return np.einsum("kan,kn,kbn->kab", vec, f, vec.conj())
 
+    def band_filled_P(self, n_filled, H=None):
+        """
+        Initial density matrix with exactly the lowest `n_filled` bands occupied at
+        every k (bands = energy index of H(k) at that k), regardless of whether some
+        of these states lie above states of band n_filled+1 elsewhere in the BZ.
+
+        hf       : ProjectedHF instance
+        n_filled : number of filled bands per k (integer, 0 ... hf.nb);
+                use filling=n_filled in hf.run
+        H        : optional (Nk, nb, nb) Hamiltonian in hf's band basis and internal
+                k order that defines the bands, e.g. a previous hf.hamiltonian(P)
+                or h0 + Delta*X for a symmetry-breaking seed. Default: h0.
+        """
+        if not 0 <= n_filled <= self.nb:
+            raise ValueError(f"n_filled must be between 0 and {self.nb}")
+        if H is None:
+            H = np.zeros((self.Nk, self.nb, self.nb), complex)
+            H[:, np.arange(self.nb), np.arange(self.nb)] = self.E0
+        _, vec = np.linalg.eigh(H)
+        V = vec[:, :, :n_filled]
+        return np.einsum("kan,kbn->kab", V, V.conj())
+
     def smooth_seed(self, Delta, X, filling):
         """
         Return a smooth initial density matrix based on eigenstates of a given operator X projected into the non-interacting bands.f
@@ -616,6 +677,7 @@ class ProjectedHF:
         tol=1e-6,
         maxiter=500,
         print_every=10,
+        occupation="global",
     ):
         """
         filling : electrons per unit cell inside the active window (0 ... nb)
@@ -638,6 +700,12 @@ class ProjectedHF:
             raise ValueError("mixing must be 'oda', 'pulay' or 'hybrid'")
         t0 = time.time()
         Ne = self._Ne(filling)
+        if occupation not in ("global", "per_k"):
+            raise ValueError("occupation must be 'global' or 'per_k'")
+        if occupation == "per_k":
+            n_k = int(round(filling))
+            if abs(filling - n_k) > 1e-12:
+                raise ValueError("occupation='per_k' needs an integer filling")
         P = (
             self.noninteracting_P(filling)
             if P_init is None
@@ -659,7 +727,10 @@ class ProjectedHF:
                     Tcur, annealing = T, False
                     mixer.reset()
             ev, vec = np.linalg.eigh(H)
-            f, mu = occupy(ev, Ne, Tcur)
+            if occupation == "per_k":
+                f, mu = occupy_per_k(ev, n_k, Tcur)
+            else:
+                f, mu = occupy(ev, Ne, Tcur)
             Pout = np.einsum("kan,kn,kbn->kab", vec, f, vec.conj())
             dP = Pout - P
             err = np.abs(dP).max()
@@ -810,7 +881,7 @@ class ProjectedHF:
     def hf_bands_at(
         self, kpts, P, chunk=128, states=None, n_jobs=1, backend="threads", single=False
     ):
-        return np.linalg.eigvalsh(
+        return np.linalg.eigh(
             self.hf_hamiltonian_at(kpts, P, chunk, states, n_jobs, backend, single)[2]
         )
 

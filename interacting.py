@@ -63,7 +63,7 @@ def two_band_subspace(momentum_radius=0.35, overlap_tolerance=0.7, **kwargs):
     Within the radius given by momentum_radius, discard any states with less overall overlap with the flatbands at the zone center than overlap_tolerance.
     The discarded blochstates are each replaced by the neighbouring state with largest overlap, which will introduce some error, but amounts to neglecting the very small observed hybridization.
     """
-    data = bm.states_on_grid(**kwargs)
+    data = bm.selected_bands(**kwargs)
     Ψ = data["blochstates"]
     kgrid = data["kgrid"]
     Nx, Ny = np.shape(Ψ)[:2]
@@ -141,7 +141,7 @@ def crystal_momentum(k):
     return k_BZ, g
 
 
-def λ_formfactor(k, q, cutoff=9, **kwargs):
+def λ_formfactor(k, q, precomputed_data=None, cutoff=9, **kwargs):
     """
     Calculate λ_nm(k,q), k∈mBZ.
     k and q should have the same shape, of the form (...,2)
@@ -149,12 +149,13 @@ def λ_formfactor(k, q, cutoff=9, **kwargs):
     diagonalized once for each set of parameters.
     Returns λ, an array with shape (...,n,n), with ... the same as in k and q, and n the number of active bands (flatbands first).
     """
-    single_particle_data = bm.states_on_grid(cutoff=cutoff, **kwargs)
-    print("Bloch-states are computed.")
-    print(single_particle_data.keys())
-    kdata = single_particle_data["kgrid"]
-    states = single_particle_data["blochstates"]
-    energies = single_particle_data["bands"]
+    if precomputed_data is None:
+        single_particle_data = bm.selected_bands(cutoff=cutoff, **kwargs)
+        kdata = single_particle_data["kgrid"]
+        states = single_particle_data["blochstates"]
+    else:
+        kdata = precomputed_data["kgrid"]
+        states = precomputed_data["blochstates"]
     # Convert the k-array into an array of indices into the precomputed data:
     idx_k = nearest_indices(kdata, k)
     states_k = states[
@@ -174,7 +175,6 @@ def λ_formfactor(k, q, cutoff=9, **kwargs):
     states_Q = states[idx_Q[0], idx_Q[1], ...]  # Again, the closest possible k-points.
     # Iterating over bands to shift the blochstates to the appropriate BZ:
     for gvector in unique_RL_shifts:
-        print(gvector)
         mask = np.isclose(Q_RL, gvector[*extra, :])
         mask = np.all(mask, axis=-1)  # Which indices require a shift by gvector
         states_Q[mask, :, :] = bm.zoneshift(
@@ -362,4 +362,41 @@ def fdff_interaction(qgrid, Λ, r, R, showprogress=True, **kwargs):
     rterm = rterm.reshape((2, 2, 2, 2, *rshape))
     r = r.reshape((*rshape, 2))
     data = {"rterm": rterm, "Rterm": Rterm, "Rgrid": R, "rgrid": r}
+    return data
+
+
+@cache_under_name("cache/wannier")
+def ffdd_interaction(qgrid, Λ, r, showprogress=True, **kwargs):
+    """
+    Computes the ffdd term of the interaction
+    """
+    δAq = (
+        np.linalg.norm(qgrid[0, 0] - qgrid[0, 1])
+        * np.linalg.norm(qgrid[0, 0] - qgrid[1, 0])
+        / PHYSICAL_SCALING**2
+    )
+    rshape = np.shape(r)[:-1]
+    r = r.reshape((-1, 2))
+    Nr = len(r)
+    coulomb = gate_screened_coulomb(
+        np.linalg.norm(qgrid / PHYSICAL_SCALING, axis=-1), **kwargs
+    )
+    rterm = np.zeros((2, 2, 2, 2, Nr), dtype=complex)
+    for i, rval in enumerate(r):
+        if showprogress and (i % 100 == 0):
+            print(f"{i / Nr * 100:.1f} % done.")
+            clear_output(wait=True)
+        rterm[..., i] = (
+            np.einsum(
+                "mnxy,ijxy,xy->mnij",
+                np.eye(2)[:, :, None, None] * coulomb[None, None, :, :],
+                Λ,
+                np.exp(-1j * np.dot(qgrid, rval)),
+            )
+            * δAq
+            / (2 * np.pi) ** 2
+        )
+    rterm = rterm.reshape((2, 2, 2, 2, *rshape))
+    r = r.reshape((*rshape, 2))
+    data = {"interaction": rterm, "rgrid": r}
     return data
